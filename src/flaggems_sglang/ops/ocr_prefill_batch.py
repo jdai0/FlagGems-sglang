@@ -1,8 +1,12 @@
 """Shape-specific Unlimited-OCR operators for MUSA."""
 
+import math
+
 import torch
 import triton
 import triton.language as tl
+
+from .moe_sum_reduce import _moe_sum_reduce_kernel
 
 
 @triton.jit
@@ -54,3 +58,84 @@ def sam_crop_projection(value, weight, bias, channels_last, rows=64, cols=64, wa
     if channels_last:
         return output
     return output.permute(0, 2, 3, 1)
+
+
+def prefill_expert_sum(values, output, scaling):
+    tokens, experts, width = values.shape
+    _moe_sum_reduce_kernel[(tokens,)](
+        values, output, tokens, experts, width, *values.stride(), *output.stride(), scaling,
+        BLOCK_M=1, BLOCK_N=2048, num_warps=2, num_stages=1,
+    )
+
+
+@triton.jit
+def ocr_op055_merge_segments(a, b, a_lse, b_lse, output, tokens,
+                             HEADS: tl.constexpr, WIDTH: tl.constexpr,
+                             A_HEAD: tl.constexpr, A_TOKEN: tl.constexpr,
+                             B_HEAD: tl.constexpr, B_TOKEN: tl.constexpr,
+                             ROWS: tl.constexpr):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    valid = row < tokens * HEADS
+    head, token = row % HEADS, row // HEADS
+    left = tl.load(a_lse + head * A_HEAD + token * A_TOKEN, valid, -math.inf)
+    right = tl.load(b_lse + head * B_HEAD + token * B_TOKEN, valid, -math.inf)
+    shift = tl.maximum(left, right)
+    left_exp = tl.exp(left - shift)
+    right_exp = tl.exp(right - shift)
+    denominator = left_exp + right_exp
+    left_weight = left_exp / denominator
+    right_weight = right_exp / denominator
+    offset = row[:, None] * WIDTH + tl.arange(0, WIDTH)[None, :]
+    av = tl.load(a + offset, valid[:, None], 0).to(tl.float32)
+    bv = tl.load(b + offset, valid[:, None], 0).to(tl.float32)
+    merged = av * left_weight[:, None] + bv * right_weight[:, None]
+    tl.store(output + offset, merged, valid[:, None])
+
+
+def merge_segments(a, a_lse, b, b_lse, rows=4):
+    tokens, heads, width = a.shape
+    output = torch.empty_like(a)
+    ocr_op055_merge_segments[(triton.cdiv(tokens * heads, rows),)](
+        a, b, a_lse, b_lse, output, tokens, heads, width, *a_lse.stride(), *b_lse.stride(), rows,
+        num_warps=4, enable_fp_fusion=False,
+    )
+    return output
+
+
+@triton.jit
+def _rotate(tensor, index, col, cos, sin, valid):
+    left = tl.load(tensor + index + col, valid, 0).to(tl.float32)
+    right = tl.load(tensor + index + col + 64, valid, 0).to(tl.float32)
+    left_cos = (left * cos).to(tl.bfloat16).to(tl.float32)
+    right_sin = (right * sin).to(tl.bfloat16).to(tl.float32)
+    right_cos = (right * cos).to(tl.bfloat16).to(tl.float32)
+    left_sin = (left * sin).to(tl.bfloat16).to(tl.float32)
+    tl.store(tensor + index + col, left_cos - right_sin, valid)
+    tl.store(tensor + index + col + 64, right_cos + left_sin, valid)
+
+
+@triton.jit
+def ocr_op060_prefill_rope(query, key, positions, cache, tokens,
+                          Q_STRIDE: tl.constexpr, K_STRIDE: tl.constexpr,
+                          ROWS: tl.constexpr, GROUP: tl.constexpr):
+    token = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    col = tl.arange(0, GROUP * 64)
+    head = tl.program_id(1) * GROUP + col // 64
+    lane = col % 64
+    position = tl.load(positions + token, token < tokens, 0).to(tl.int32)
+    angle = position[:, None] * 128 + lane[None, :]
+    cos = tl.load(cache + angle).to(tl.float32)
+    sin = tl.load(cache + angle + 64).to(tl.float32)
+    valid = (token[:, None] < tokens) & (head[None, :] < 10)
+    elements = (head * 128 + lane)[None, :]
+    _rotate(query, token[:, None] * Q_STRIDE, elements, cos, sin, valid)
+    _rotate(key, token[:, None] * K_STRIDE, elements, cos, sin, valid)
+
+
+def prefill_rope(positions, query, key, cache, rows=2, heads=4, warps=4):
+    tokens = query.shape[0]
+    ocr_op060_prefill_rope[(triton.cdiv(tokens, rows), triton.cdiv(10, heads))](
+        query, key, positions, cache, tokens, query.stride(0), key.stride(0), rows, heads,
+        num_warps=warps, enable_fp_fusion=False,
+    )
+    return query, key
